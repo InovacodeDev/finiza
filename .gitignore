@@ -4,19 +4,21 @@ dist/
 dist-ssr/
 *.local
 
-# Environment secrets & local database (NEVER commit personal deploy or Pluggy keys!)
+# Environment secrets & local databases (NEVER commit personal deploy, admin password, or Pluggy keys!)
 .env
 .env.*
 !.env.example
+.secrets/
 .data/
 *.db
 *.db-shm
 *.db-wal
 
-# AWS Amplify generated outputs (auto-generated per user's own fork deploy!)
-amplify_outputs.json
-amplify_outputs.dart
+# AWS Amplify Gen 3 local state & generated build artifacts (auto-generated per developer's fork!)
+amplify.local.json
 .amplify/
+.aws-sam/
+amplify_outputs.json
 cdk.out/
 
 # Editor & OS

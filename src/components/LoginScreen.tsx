@@ -9,8 +9,8 @@ interface LoginScreenProps {
 
 /**
  * Admin-only Sign-In screen.
- * No public sign-up option: the sole admin account is provisioned automatically
- * when the backend/database is initialized (Cognito allowAdminCreateUserOnly = true).
+ * No public sign-up option: `disableSignUp: true` in amplify.jsonc; the sole admin account
+ * is provisioned per developer from private secrets (ADMIN_EMAIL / ADMIN_PASSWORD).
  */
 export function LoginScreen({ onLogin }: LoginScreenProps) {
   const [email, setEmail] = useState('');
@@ -131,7 +131,7 @@ export function LoginScreen({ onLogin }: LoginScreenProps) {
             <Lock size={14} />
             <span>
               {IS_AMPLIFY_MODE
-                ? 'AWS Cognito (cadastro público desativado)'
+                ? 'AWS Amplify Gen 3 Auth (cadastro público desativado)'
                 : 'Modo local • Credenciais definidas no .env (ADMIN_EMAIL / ADMIN_PASSWORD)'}
             </span>
           </div>

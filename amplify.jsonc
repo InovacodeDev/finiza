@@ -1,0 +1,23 @@
+{
+  "name": "finiza",
+  "deploy": {
+    "install": "npm ci",
+    "build": "npm run build",
+    "output_directory": "dist"
+  },
+  "spa_fallback": "/index.html",
+  "backend": {
+    "auth": {
+      "appName": "Finiza",
+      "emailAndPassword": {
+        "enabled": true,
+        "disableSignUp": true,
+        "minPasswordLength": 8
+      }
+    }
+  },
+  "env": {
+    "production": {},
+    "preview": {}
+  }
+}

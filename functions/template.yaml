@@ -1,0 +1,113 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Finiza (Inovacode) — Pluggy API v2 Sync, Webhook, Scheduled Sync (EventBridge)
+  and Admin Provisioning Lambda connected to an AWS Amplify Gen 3 backend branch.
+  Zero hardcoded deploy identifiers or secrets; safe for public forks.
+
+Parameters:
+  BackendUrl:
+    Type: String
+    Description: AMPLIFY_BACKEND_URL from `aws amplifygen3 backend info --env <env>`
+  PublishableKey:
+    Type: String
+    Description: AMPLIFY_BACKEND_PUBLISHABLE_KEY from `aws amplifygen3 backend info --env <env>`
+  BranchArn:
+    Type: String
+    Description: BranchArn from `aws amplifygen3 backend info --env <env>`
+  AppOrigin:
+    Type: String
+    Description: Frontend origin URL (e.g. https://production--<app-id>.amplify.app)
+  PluggyClientId:
+    Type: String
+    NoEcho: true
+    Description: Personal Pluggy Passport Client ID (unique per developer)
+  PluggyClientSecret:
+    Type: String
+    NoEcho: true
+    Description: Personal Pluggy Passport Client Secret (unique per developer)
+  PluggyWebhookSecret:
+    Type: String
+    NoEcho: true
+    Default: ''
+    Description: Optional shared secret for validating Pluggy webhooks (x-pluggy-webhook-secret)
+  PluggyItemIds:
+    Type: String
+    Default: ''
+    Description: Optional comma-separated Pluggy itemIds (up to 5 free on Pluggy Passport)
+  AdminEmail:
+    Type: String
+    Default: ''
+    Description: Sole Finiza administrator email (unique per developer)
+  AdminPassword:
+    Type: String
+    NoEcho: true
+    Default: ''
+    Description: Sole Finiza administrator password secret (min 8 chars, unique per developer)
+
+Resources:
+  PluggySyncFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../
+      Handler: functions/pluggy-sync/handler.handler
+      Runtime: nodejs22.x
+      Architectures:
+        - arm64
+      Timeout: 120
+      MemorySize: 512
+      Environment:
+        Variables:
+          AMPLIFY_BACKEND_URL: !Ref BackendUrl
+          AMPLIFY_BACKEND_PUBLISHABLE_KEY: !Ref PublishableKey
+          PLUGGY_CLIENT_ID: !Ref PluggyClientId
+          PLUGGY_CLIENT_SECRET: !Ref PluggyClientSecret
+          PLUGGY_WEBHOOK_SECRET: !Ref PluggyWebhookSecret
+          PLUGGY_ITEM_IDS: !Ref PluggyItemIds
+          ADMIN_EMAIL: !Ref AdminEmail
+          ADMIN_PASSWORD: !Ref AdminPassword
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - amplifygen3:Connect
+              Resource: !Ref BranchArn
+      FunctionUrlConfig:
+        AuthType: NONE
+        Cors:
+          AllowOrigins:
+            - !Ref AppOrigin
+          AllowHeaders:
+            - authorization
+            - content-type
+            - x-pluggy-webhook-secret
+          AllowMethods:
+            - POST
+      Events:
+        DailyOpenFinanceSync:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: rate(1 day)
+            Description: Daily automatic Pluggy API v2 Open Finance synchronization
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: es2023
+        Format: esm
+        OutExtension:
+          - .js=.mjs
+        Sourcemap: false
+        EntryPoints:
+          - functions/pluggy-sync/handler.ts
+
+Outputs:
+  FunctionUrl:
+    Description: Set this as AMPLIFY_PLUGGY_SYNC_URL via `aws amplifygen3 var set AMPLIFY_PLUGGY_SYNC_URL <url> --env <env>`
+    Value: !GetAtt PluggySyncFunctionUrl.FunctionUrl
+  WebhookUrl:
+    Description: Optional Pluggy real-time webhook URL
+    Value: !Sub '${PluggySyncFunctionUrl.FunctionUrl}webhook'
+  FunctionName:
+    Description: Lambda function name (use for `aws lambda invoke` admin bootstrap or manual sync)
+    Value: !Ref PluggySyncFunction

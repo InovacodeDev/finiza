@@ -1,40 +1,105 @@
-import { Amplify } from 'aws-amplify';
-import { getCurrentUser, signIn, signOut } from 'aws-amplify/auth';
-import { generateClient } from 'aws-amplify/data';
-import type { Schema } from '../../amplify/data/resource.js';
+import { createClient, type BackendClient } from '@aws-amplifygen3/backend-client-js';
 import { resolveBankBrand } from '../../shared/bank-branding.js';
 import { DEFAULT_CATEGORIES } from '../../shared/default-categories.js';
+import {
+  rowToAccount,
+  rowToBill,
+  rowToBudget,
+  rowToCategory,
+  rowToConnection,
+  rowToGoal,
+  rowToInvestment,
+  rowToRecurring,
+  rowToRule,
+  rowToSyncLog,
+  rowToTransaction,
+  type PgRow,
+} from '../../shared/pg-mappers.js';
 import type {
   AppBootstrapPayload,
-  BankAccount,
-  BankConnection,
-  Budget,
-  Category,
-  CategoryRule,
-  CreditCardBill,
   Goal,
-  Investment,
   RecurringItem,
-  SyncLog,
-  Transaction,
 } from '../../shared/types.js';
 
-// Automatically detect amplify_outputs.json when built/deployed on AWS Amplify (zero hardcoded deploy config!)
-const amplifyModules = import.meta.glob('../../amplify_outputs.json', {
-  eager: true,
-}) as Record<string, { default?: Record<string, unknown> }>;
+// Automatically populated by AWS Amplify Gen 3 during `aws amplifygen3 deploy` or `aws amplifygen3 local run`.
+// Zero fixed/hardcoded deploy identifiers: every fork gets its own backend URL & publishable key at build time.
+const AMPLIFY_BACKEND_URL =
+  typeof __AMPLIFY_BACKEND_URL__ === 'string' ? __AMPLIFY_BACKEND_URL__.trim() : '';
+const AMPLIFY_BACKEND_PUBLISHABLE_KEY =
+  typeof __AMPLIFY_BACKEND_PUBLISHABLE_KEY__ === 'string'
+    ? __AMPLIFY_BACKEND_PUBLISHABLE_KEY__.trim()
+    : '';
+const AMPLIFY_PLUGGY_SYNC_URL =
+  typeof __AMPLIFY_PLUGGY_SYNC_URL__ === 'string' ? __AMPLIFY_PLUGGY_SYNC_URL__.trim() : '';
 
-const amplifyOutputs = Object.values(amplifyModules)[0]?.default ?? null;
-export const IS_AMPLIFY_MODE = Boolean(amplifyOutputs && Object.keys(amplifyOutputs).length > 0);
-
-if (IS_AMPLIFY_MODE && amplifyOutputs) {
-  Amplify.configure(amplifyOutputs as Parameters<typeof Amplify.configure>[0]);
-}
+export const IS_AMPLIFY_MODE = Boolean(AMPLIFY_BACKEND_URL && AMPLIFY_BACKEND_PUBLISHABLE_KEY);
 
 const TOKEN_STORAGE_KEY = 'finiza_admin_token';
 
-function getAmplifyClient() {
-  return generateClient<Schema>();
+let cachedBackendClient: BackendClient | null = null;
+
+function getAmplifyClient(): BackendClient {
+  if (!cachedBackendClient) {
+    cachedBackendClient = createClient(AMPLIFY_BACKEND_URL, AMPLIFY_BACKEND_PUBLISHABLE_KEY, {
+      auth: { locale: 'pt-BR' },
+    });
+  }
+  return cachedBackendClient;
+}
+
+function unwrapData<T>(
+  res: { data: T; error: { code?: string; message?: string } | null },
+  fallbackMessage: string
+): T {
+  if (res.error) {
+    throw new Error(res.error.message || `${fallbackMessage} (${res.error.code || 'erro'})`);
+  }
+  return res.data;
+}
+
+function createClientId(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}-${crypto.randomUUID()}`;
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+async function callSyncFunction(payload: Record<string, unknown>): Promise<unknown> {
+  if (!AMPLIFY_PLUGGY_SYNC_URL) {
+    throw new Error(
+      'URL da função de sincronização Pluggy não configurada. Defina AMPLIFY_PLUGGY_SYNC_URL nas variáveis do AWS Amplify.'
+    );
+  }
+  const client = getAmplifyClient();
+  const tokenRes = await client.auth.token();
+  const jwt = tokenRes.data?.token;
+  if (tokenRes.error || !jwt) {
+    throw new Error('Sessão expirada. Faça login novamente para sincronizar com o Open Finance.');
+  }
+
+  const res = await fetch(AMPLIFY_PLUGGY_SYNC_URL, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${jwt}`,
+    },
+    body: JSON.stringify(payload),
+  });
+
+  const data = (await res.json().catch(() => ({}))) as { error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || `Erro HTTP ${res.status} ao sincronizar com o Pluggy.`);
+  }
+  return data;
+}
+
+async function triggerReprocessIfAvailable(): Promise<void> {
+  if (!AMPLIFY_PLUGGY_SYNC_URL) return;
+  try {
+    await callSyncFunction({ action: 'reprocess' });
+  } catch {
+    // Non-blocking: UI already saved the user's change in PostgreSQL.
+  }
 }
 
 async function localFetch<T>(path: string, init?: RequestInit): Promise<T> {
@@ -59,8 +124,10 @@ export const finizaApi = {
   async checkSession(): Promise<{ email: string } | null> {
     if (IS_AMPLIFY_MODE) {
       try {
-        const user = await getCurrentUser();
-        return { email: user.signInDetails?.loginId || user.username };
+        const client = getAmplifyClient();
+        const { data, error } = await client.auth.getSession();
+        if (error || !data.session?.user?.email) return null;
+        return { email: data.session.user.email };
       } catch {
         return null;
       }
@@ -78,11 +145,16 @@ export const finizaApi = {
 
   async login(email: string, password: string): Promise<{ email: string }> {
     if (IS_AMPLIFY_MODE) {
-      const res = await signIn({ username: email.trim().toLowerCase(), password });
-      if (!res.isSignedIn) {
-        throw new Error('Autenticação adicional necessária no Cognito.');
+      const client = getAmplifyClient();
+      const normalizedEmail = email.trim().toLowerCase();
+      const { data, error } = await client.auth.signIn.email({
+        email: normalizedEmail,
+        password,
+      });
+      if (error || !data.session) {
+        throw new Error(error?.message || 'Credenciais de administrador inválidas.');
       }
-      return { email: email.trim().toLowerCase() };
+      return { email: data.session.user.email || normalizedEmail };
     }
 
     const res = await localFetch<{ token: string; email: string }>('/api/auth/login', {
@@ -95,7 +167,8 @@ export const finizaApi = {
 
   async logout(): Promise<void> {
     if (IS_AMPLIFY_MODE) {
-      await signOut();
+      const client = getAmplifyClient();
+      await client.auth.signOut();
       return;
     }
     localStorage.removeItem(TOKEN_STORAGE_KEY);
@@ -120,39 +193,58 @@ export const finizaApi = {
       goals,
       logs,
     ] = await Promise.all([
-      client.models.BankConnection.list({ limit: 50 }),
-      client.models.BankAccount.list({ limit: 200 }),
-      client.models.CreditCardBill.list({ limit: 500 }),
-      client.models.Transaction.list({ limit: 2000 }),
-      client.models.Investment.list({ limit: 500 }),
-      client.models.Category.list({ limit: 100 }),
-      client.models.CategoryRule.list({ limit: 200 }),
-      client.models.RecurringItem.list({ limit: 200 }),
-      client.models.Budget.list({ limit: 100 }),
-      client.models.Goal.list({ limit: 100 }),
-      client.models.SyncLog.list({ limit: 30 }),
+      client.from('bank_connections').select('*').order('created_at', { ascending: true }),
+      client.from('bank_accounts').select('*'),
+      client.from('credit_card_bills').select('*').order('due_date', { ascending: false }),
+      client.from('transactions').select('*').order('date', { ascending: false }).limit(5000),
+      client.from('investments').select('*'),
+      client.from('categories').select('*'),
+      client.from('category_rules').select('*').order('created_at', { ascending: false }),
+      client.from('recurring_items').select('*').order('amount', { ascending: false }),
+      client.from('budgets').select('*'),
+      client.from('goals').select('*'),
+      client.from('sync_logs').select('*').order('timestamp', { ascending: false }).limit(30),
     ]);
 
+    const connections = (unwrapData(conns, 'Erro ao carregar conexões') as PgRow[]).map(
+      rowToConnection
+    );
+    const accounts = (unwrapData(accs, 'Erro ao carregar contas') as PgRow[]).map(rowToAccount);
+    const creditBills = (unwrapData(bills, 'Erro ao carregar faturas') as PgRow[]).map(rowToBill);
+    const transactions = (unwrapData(txs, 'Erro ao carregar transações') as PgRow[]).map(
+      rowToTransaction
+    );
+    const investments = (unwrapData(invs, 'Erro ao carregar investimentos') as PgRow[]).map(
+      rowToInvestment
+    );
+    const categoryRows = (unwrapData(cats, 'Erro ao carregar categorias') as PgRow[]).map(
+      rowToCategory
+    );
+    const categoryRules = (unwrapData(rules, 'Erro ao carregar regras') as PgRow[]).map(rowToRule);
+    const recurring = (unwrapData(recs, 'Erro ao carregar recorrências') as PgRow[]).map(
+      rowToRecurring
+    );
+    const budgetRows = (unwrapData(budgets, 'Erro ao carregar orçamentos') as PgRow[]).map(
+      rowToBudget
+    );
+    const goalRows = (unwrapData(goals, 'Erro ao carregar metas') as PgRow[]).map(rowToGoal);
+    const syncLogs = (unwrapData(logs, 'Erro ao carregar histórico de sync') as PgRow[]).map(
+      rowToSyncLog
+    );
+
     return {
-      connections: (conns.data as unknown as BankConnection[]) || [],
-      accounts: (accs.data as unknown as BankAccount[]) || [],
-      bills: (bills.data as unknown as CreditCardBill[]) || [],
-      transactions: ((txs.data as unknown as Transaction[]) || []).sort((a, b) =>
-        b.date.localeCompare(a.date)
-      ),
-      investments: (invs.data as unknown as Investment[]) || [],
-      categories:
-        cats.data && cats.data.length > 0
-          ? (cats.data as unknown as Category[])
-          : DEFAULT_CATEGORIES,
-      rules: (rules.data as unknown as CategoryRule[]) || [],
-      recurring: (recs.data as unknown as RecurringItem[]) || [],
-      budgets: (budgets.data as unknown as Budget[]) || [],
-      goals: (goals.data as unknown as Goal[]) || [],
-      syncLogs: ((logs.data as unknown as SyncLog[]) || []).sort((a, b) =>
-        b.timestamp.localeCompare(a.timestamp)
-      ),
-      pluggyConfigured: true,
+      connections,
+      accounts,
+      bills: creditBills,
+      transactions,
+      investments,
+      categories: categoryRows.length > 0 ? categoryRows : DEFAULT_CATEGORIES,
+      rules: categoryRules,
+      recurring,
+      budgets: budgetRows,
+      goals: goalRows,
+      syncLogs,
+      pluggyConfigured: Boolean(AMPLIFY_PLUGGY_SYNC_URL),
       maxFreeConnections: 5,
     };
   },
@@ -170,16 +262,27 @@ export const finizaApi = {
     const cleanId = itemId.trim();
     const name = label?.trim() || 'Instituição Open Finance';
     const brand = resolveBankBrand(name);
-    await client.models.BankConnection.create({
-      id: `conn-${cleanId}`,
-      itemId: cleanId,
-      institutionName: name,
-      shortCode: brand.shortCode,
-      brandBg: brand.brandBg,
-      brandFg: brand.brandFg,
-      status: 'PENDING',
-    });
-    await client.mutations.triggerPluggySync({ itemId: cleanId });
+
+    unwrapData(
+      await client.from('bank_connections').upsert(
+        {
+          id: `conn-${cleanId}`,
+          item_id: cleanId,
+          institution_name: name,
+          short_code: brand.shortCode,
+          brand_bg: brand.brandBg,
+          brand_fg: brand.brandFg,
+          status: 'PENDING',
+          created_at: new Date().toISOString(),
+        },
+        { onConflict: 'item_id' }
+      ),
+      'Erro ao cadastrar conexão Open Finance'
+    );
+
+    if (AMPLIFY_PLUGGY_SYNC_URL) {
+      await callSyncFunction({ itemId: cleanId });
+    }
   },
 
   async deleteConnection(connectionId: string): Promise<void> {
@@ -190,7 +293,10 @@ export const finizaApi = {
       return;
     }
     const client = getAmplifyClient();
-    await client.models.BankConnection.delete({ id: connectionId });
+    unwrapData(
+      await client.from('bank_connections').delete().eq('id', connectionId),
+      'Erro ao remover conexão'
+    );
   },
 
   async syncConnections(itemId?: string): Promise<unknown> {
@@ -200,9 +306,7 @@ export const finizaApi = {
         body: JSON.stringify({ itemId }),
       });
     }
-    const client = getAmplifyClient();
-    const res = await client.mutations.triggerPluggySync({ itemId: itemId || undefined });
-    return res.data;
+    return callSyncFunction(itemId ? { itemId } : {});
   },
 
   async updateTransaction(
@@ -217,25 +321,44 @@ export const finizaApi = {
       return;
     }
     const client = getAmplifyClient();
-    await client.models.Transaction.update({
-      id,
-      ...(payload.categoryId ? { categoryId: payload.categoryId, categoryLocked: true } : {}),
-      ...(typeof payload.isInternal === 'boolean'
-        ? { isInternal: payload.isInternal, internalLocked: true }
-        : {}),
-    });
+    const patch: Record<string, unknown> = {};
+    if (payload.categoryId) {
+      patch.category_id = payload.categoryId;
+      patch.category_locked = true;
+    }
+    if (typeof payload.isInternal === 'boolean') {
+      patch.is_internal = payload.isInternal;
+      patch.internal_locked = true;
+      patch.internal_reason = payload.isInternal ? 'MANUAL_ADMIN' : null;
+    }
+
+    if (Object.keys(patch).length > 0) {
+      unwrapData(
+        await client.from('transactions').update(patch).eq('id', id),
+        'Erro ao atualizar transação'
+      );
+    }
+
     if (payload.createRulePattern && payload.categoryId) {
-      await client.models.CategoryRule.create({
-        pattern: payload.createRulePattern.trim().toUpperCase(),
-        categoryId: payload.categoryId,
-        hits: 1,
-      });
+      unwrapData(
+        await client.from('category_rules').insert({
+          id: createClientId('rule'),
+          pattern: payload.createRulePattern.trim().toUpperCase(),
+          category_id: payload.categoryId,
+          hits: 1,
+          created_at: new Date().toISOString(),
+        }),
+        'Erro ao criar regra automática'
+      );
+      await triggerReprocessIfAvailable();
     }
   },
 
   async updateRecurring(
     id: string,
-    patch: Partial<Pick<RecurringItem, 'active' | 'kind' | 'cycle' | 'categoryId' | 'title' | 'renewalMonth'>>
+    patch: Partial<
+      Pick<RecurringItem, 'active' | 'kind' | 'cycle' | 'categoryId' | 'title' | 'renewalMonth'>
+    >
   ): Promise<void> {
     if (!IS_AMPLIFY_MODE) {
       await localFetch(`/api/recurring/${encodeURIComponent(id)}`, {
@@ -245,10 +368,18 @@ export const finizaApi = {
       return;
     }
     const client = getAmplifyClient();
-    await client.models.RecurringItem.update({
-      id,
-      ...patch,
-    });
+    const dbPatch: Record<string, unknown> = {};
+    if (typeof patch.active === 'boolean') dbPatch.active = patch.active;
+    if (patch.kind !== undefined) dbPatch.kind = patch.kind;
+    if (patch.cycle !== undefined) dbPatch.cycle = patch.cycle;
+    if (patch.categoryId !== undefined) dbPatch.category_id = patch.categoryId;
+    if (patch.title !== undefined) dbPatch.title = patch.title;
+    if (patch.renewalMonth !== undefined) dbPatch.renewal_month = patch.renewalMonth;
+
+    unwrapData(
+      await client.from('recurring_items').update(dbPatch).eq('id', id),
+      'Erro ao atualizar recorrência'
+    );
   },
 
   async saveBudget(categoryId: string, monthlyLimit: number): Promise<void> {
@@ -260,13 +391,16 @@ export const finizaApi = {
       return;
     }
     const client = getAmplifyClient();
-    const existing = await client.models.Budget.list({ limit: 100 });
-    const match = existing.data?.find((b) => b.categoryId === categoryId);
-    if (match) {
-      await client.models.Budget.update({ id: match.id, monthlyLimit });
-    } else {
-      await client.models.Budget.create({ categoryId, monthlyLimit });
-    }
+    unwrapData(
+      await client.from('budgets').upsert(
+        {
+          category_id: categoryId,
+          monthly_limit: monthlyLimit,
+        },
+        { onConflict: 'category_id' }
+      ),
+      'Erro ao salvar orçamento'
+    );
   },
 
   async deleteBudget(categoryId: string): Promise<void> {
@@ -277,11 +411,10 @@ export const finizaApi = {
       return;
     }
     const client = getAmplifyClient();
-    const existing = await client.models.Budget.list({ limit: 100 });
-    const match = existing.data?.find((b) => b.categoryId === categoryId);
-    if (match) {
-      await client.models.Budget.delete({ id: match.id });
-    }
+    unwrapData(
+      await client.from('budgets').delete().eq('category_id', categoryId),
+      'Erro ao remover orçamento'
+    );
   },
 
   async saveGoal(goal: Omit<Goal, 'id'> & { id?: string }): Promise<void> {
@@ -293,26 +426,22 @@ export const finizaApi = {
       return;
     }
     const client = getAmplifyClient();
-    if (goal.id) {
-      await client.models.Goal.update({
-        id: goal.id,
-        title: goal.title,
-        targetAmount: goal.targetAmount,
-        currentAmount: goal.currentAmount,
-        monthlyContribution: goal.monthlyContribution,
-        linkedInvestmentId: goal.linkedInvestmentId,
-        color: goal.color,
-      });
-    } else {
-      await client.models.Goal.create({
-        title: goal.title,
-        targetAmount: goal.targetAmount,
-        currentAmount: goal.currentAmount,
-        monthlyContribution: goal.monthlyContribution,
-        linkedInvestmentId: goal.linkedInvestmentId,
-        color: goal.color,
-      });
-    }
+    const id = goal.id || createClientId('goal');
+    unwrapData(
+      await client.from('goals').upsert(
+        {
+          id,
+          title: goal.title,
+          target_amount: goal.targetAmount,
+          current_amount: goal.currentAmount,
+          monthly_contribution: goal.monthlyContribution,
+          linked_investment_id: goal.linkedInvestmentId ?? null,
+          color: goal.color,
+        },
+        { onConflict: 'id' }
+      ),
+      'Erro ao salvar meta financeira'
+    );
   },
 
   async deleteGoal(id: string): Promise<void> {
@@ -321,7 +450,10 @@ export const finizaApi = {
       return;
     }
     const client = getAmplifyClient();
-    await client.models.Goal.delete({ id });
+    unwrapData(
+      await client.from('goals').delete().eq('id', id),
+      'Erro ao remover meta'
+    );
   },
 
   async addRule(pattern: string, categoryId: string): Promise<void> {
@@ -333,11 +465,17 @@ export const finizaApi = {
       return;
     }
     const client = getAmplifyClient();
-    await client.models.CategoryRule.create({
-      pattern: pattern.trim().toUpperCase(),
-      categoryId,
-      hits: 0,
-    });
+    unwrapData(
+      await client.from('category_rules').insert({
+        id: createClientId('rule'),
+        pattern: pattern.trim().toUpperCase(),
+        category_id: categoryId,
+        hits: 0,
+        created_at: new Date().toISOString(),
+      }),
+      'Erro ao criar regra de categorização'
+    );
+    await triggerReprocessIfAvailable();
   },
 
   async deleteRule(id: string): Promise<void> {
@@ -346,6 +484,9 @@ export const finizaApi = {
       return;
     }
     const client = getAmplifyClient();
-    await client.models.CategoryRule.delete({ id });
+    unwrapData(
+      await client.from('category_rules').delete().eq('id', id),
+      'Erro ao remover regra'
+    );
   },
 };

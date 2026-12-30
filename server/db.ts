@@ -205,16 +205,27 @@ export function hashPassword(password: string, salt: string): string {
 
 /**
  * Auto-seeds the sole Admin user (NO public sign-up!) and default categories on DB init.
+ * Uses ADMIN_EMAIL and ADMIN_PASSWORD from the developer's private environment/secrets.
+ * If ADMIN_PASSWORD is not set in local dev, generates a random one-time password and prints it once.
  */
 export function ensureSeededDatabase() {
   const adminEmail = (process.env.ADMIN_EMAIL || 'admin@finiza.local').trim().toLowerCase();
-  const adminPassword = process.env.ADMIN_PASSWORD || 'Finiza@2026';
+  let adminPassword = (process.env.ADMIN_PASSWORD || '').trim();
 
   const existingAdmin = db.prepare('SELECT id, email FROM admin_user WHERE id = 1').get() as
     | { id: number; email: string }
     | undefined;
 
   if (!existingAdmin) {
+    if (!adminPassword) {
+      adminPassword = crypto.randomBytes(12).toString('base64url');
+      console.warn(
+        `[Finiza] ADMIN_PASSWORD não definido no .env. Senha temporária gerada para ${adminEmail}: ${adminPassword}`
+      );
+      console.warn(
+        '[Finiza] Recomendado: defina ADMIN_EMAIL e ADMIN_PASSWORD únicos no seu .env (ou Secrets no AWS Amplify).'
+      );
+    }
     const salt = crypto.randomBytes(16).toString('hex');
     const passwordHash = hashPassword(adminPassword, salt);
     db.prepare(
