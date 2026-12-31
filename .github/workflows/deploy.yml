@@ -1,0 +1,264 @@
+name: Deploy Finiza (AWS Amplify Gen 3)
+
+# Disparado manualmente com 1 toque pelo app ou site do GitHub (ideal para celular e forks públicos).
+# Se quiser deploy automático a cada push na main após configurar os Secrets, descomente o bloco `push`.
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Ambiente de destino no AWS Amplify Gen 3'
+        required: true
+        default: 'production'
+        type: choice
+        options:
+          - production
+          - preview
+      sync_admin_password:
+        description: 'Atualizar a senha do admin existente com o secret ADMIN_PASSWORD?'
+        required: false
+        default: false
+        type: boolean
+  # push:
+  #   branches:
+  #     - main
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: finiza-deploy-${{ inputs.environment || 'production' }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy Fullstack + Pluggy Lambda (${{ inputs.environment || 'production' }})
+    runs-on: ubuntu-latest
+    env:
+      TARGET_ENV: ${{ inputs.environment || 'production' }}
+      AWS_REGION_RESOLVED: ${{ secrets.AWS_REGION || 'us-east-1' }}
+      CI: 'true'
+
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@v4
+
+      - name: Validar Secrets obrigatórios
+        env:
+          HAS_ROLE: ${{ secrets.AWS_ROLE_ARN != '' }}
+          HAS_KEY: ${{ secrets.AWS_ACCESS_KEY_ID != '' }}
+          HAS_SECRET: ${{ secrets.AWS_SECRET_ACCESS_KEY != '' }}
+          HAS_ADMIN_EMAIL: ${{ secrets.ADMIN_EMAIL != '' }}
+          HAS_ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD != '' }}
+          HAS_PLUGGY_ID: ${{ secrets.PLUGGY_CLIENT_ID != '' }}
+          HAS_PLUGGY_SECRET: ${{ secrets.PLUGGY_CLIENT_SECRET != '' }}
+        run: |
+          MISSING=()
+          if [ "$HAS_ROLE" != "true" ] && { [ "$HAS_KEY" != "true" ] || [ "$HAS_SECRET" != "true" ]; }; then
+            MISSING+=("AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY (ou AWS_ROLE_ARN)")
+          fi
+          [ "$HAS_ADMIN_EMAIL" != "true" ] && MISSING+=("ADMIN_EMAIL")
+          [ "$HAS_ADMIN_PASSWORD" != "true" ] && MISSING+=("ADMIN_PASSWORD")
+          [ "$HAS_PLUGGY_ID" != "true" ] && MISSING+=("PLUGGY_CLIENT_ID")
+          [ "$HAS_PLUGGY_SECRET" != "true" ] && MISSING+=("PLUGGY_CLIENT_SECRET")
+
+          if [ ${#MISSING[@]} -gt 0 ]; then
+            echo "::error::Secrets obrigatórios ausentes em Settings -> Secrets and variables -> Actions:"
+            for item in "${MISSING[@]}"; do
+              echo "  - $item"
+            done
+            exit 1
+          fi
+          echo "Todos os secrets obrigatórios estão presentes."
+
+      - name: Configurar credenciais AWS (OIDC)
+        if: ${{ secrets.AWS_ROLE_ARN != '' }}
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION_RESOLVED }}
+
+      - name: Configurar credenciais AWS (Access Keys)
+        if: ${{ secrets.AWS_ROLE_ARN == '' }}
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION_RESOLVED }}
+
+      - name: Configurar Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Instalar dependências e validar qualidade
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+
+      - name: Garantir AWS CLI v2 com suporte a amplifygen3
+        run: |
+          if ! aws amplifygen3 help >/dev/null 2>&1; then
+            echo "Atualizando AWS CLI v2 para habilitar comandos amplifygen3..."
+            curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o /tmp/awscliv2.zip
+            unzip -q /tmp/awscliv2.zip -d /tmp/awscli-install
+            sudo /tmp/awscli-install/aws/install --update
+            rm -rf /tmp/awscliv2.zip /tmp/awscli-install
+          fi
+          aws --version
+          aws amplifygen3 --version || true
+
+      - name: Configurar AWS SAM CLI
+        uses: aws-actions/setup-sam@v2
+
+      - name: Deploy do Frontend + PostgreSQL Serverless + Auth (Amplify Gen 3)
+        id: amplify_deploy
+        run: |
+          DEPLOY_LOG=$(mktemp)
+          aws amplifygen3 deploy --env "$TARGET_ENV" 2>&1 | tee "$DEPLOY_LOG"
+
+          APP_URL=$(grep -Eo 'https://[^[:space:]]+\.amplify\.app' "$DEPLOY_LOG" | tail -n 1 || true)
+          if [ -z "$APP_URL" ]; then
+            APP_URL=$(aws amplifygen3 env get --env "$TARGET_ENV" --output json \
+              | jq -r '.. | strings | select(startswith("https://"))' \
+              | head -n 1 || true)
+          fi
+          rm -f "$DEPLOY_LOG"
+
+          if [ -z "$APP_URL" ]; then
+            echo "::error::Não foi possível detectar a URL pública do ambiente $TARGET_ENV."
+            exit 1
+          fi
+          echo "app_url=$APP_URL" >> "$GITHUB_OUTPUT"
+          echo "Aplicação publicada em: $APP_URL"
+
+      - name: Sincronizar Secrets no ambiente AWS Amplify Gen 3
+        env:
+          ADMIN_EMAIL: ${{ secrets.ADMIN_EMAIL }}
+          ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+          PLUGGY_CLIENT_ID: ${{ secrets.PLUGGY_CLIENT_ID }}
+          PLUGGY_CLIENT_SECRET: ${{ secrets.PLUGGY_CLIENT_SECRET }}
+          PLUGGY_WEBHOOK_SECRET: ${{ secrets.PLUGGY_WEBHOOK_SECRET }}
+        run: |
+          aws amplifygen3 var set ADMIN_EMAIL "$ADMIN_EMAIL" --env "$TARGET_ENV"
+          printf %s "$ADMIN_PASSWORD" | aws amplifygen3 var set ADMIN_PASSWORD --secret --env "$TARGET_ENV"
+          printf %s "$PLUGGY_CLIENT_ID" | aws amplifygen3 var set PLUGGY_CLIENT_ID --secret --env "$TARGET_ENV"
+          printf %s "$PLUGGY_CLIENT_SECRET" | aws amplifygen3 var set PLUGGY_CLIENT_SECRET --secret --env "$TARGET_ENV"
+          if [ -n "$PLUGGY_WEBHOOK_SECRET" ]; then
+            printf %s "$PLUGGY_WEBHOOK_SECRET" | aws amplifygen3 var set PLUGGY_WEBHOOK_SECRET --secret --env "$TARGET_ENV"
+          fi
+
+      - name: Obter informações do backend Amplify Gen 3
+        id: backend_info
+        run: |
+          INFO=$(aws amplifygen3 backend info --env "$TARGET_ENV" --output json)
+          BACKEND_URL=$(echo "$INFO" | jq -r '.BackendUrl // .backendUrl // .Url // .url // empty')
+          PUBLISHABLE_KEY=$(echo "$INFO" | jq -r '.PublishableKey // .publishableKey // empty')
+          BRANCH_ARN=$(echo "$INFO" | jq -r '.BranchArn // .branchArn // empty')
+
+          if [ -z "$BACKEND_URL" ] || [ -z "$PUBLISHABLE_KEY" ] || [ -z "$BRANCH_ARN" ]; then
+            echo "::error::Saída incompleta de aws amplifygen3 backend info:"
+            echo "$INFO"
+            exit 1
+          fi
+
+          echo "::add-mask::$PUBLISHABLE_KEY"
+          echo "backend_url=$BACKEND_URL" >> "$GITHUB_OUTPUT"
+          echo "publishable_key=$PUBLISHABLE_KEY" >> "$GITHUB_OUTPUT"
+          echo "branch_arn=$BRANCH_ARN" >> "$GITHUB_OUTPUT"
+
+      - name: Provisionar conta única de Administrador (a partir dos Secrets)
+        env:
+          AMPLIFY_BACKEND_URL: ${{ steps.backend_info.outputs.backend_url }}
+          ADMIN_EMAIL: ${{ secrets.ADMIN_EMAIL }}
+          ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+          SYNC_PW: ${{ inputs.sync_admin_password }}
+        run: |
+          if [ "$SYNC_PW" = "true" ]; then
+            npm run bootstrap:admin -- --sync-password
+          else
+            npm run bootstrap:admin
+          fi
+
+      - name: Build e Deploy da Lambda Pluggy Sync + Agendamento Diário (AWS SAM)
+        id: sam_deploy
+        env:
+          APP_ORIGIN: ${{ steps.amplify_deploy.outputs.app_url }}
+          BACKEND_URL: ${{ steps.backend_info.outputs.backend_url }}
+          PUBLISHABLE_KEY: ${{ steps.backend_info.outputs.publishable_key }}
+          BRANCH_ARN: ${{ steps.backend_info.outputs.branch_arn }}
+          ADMIN_EMAIL: ${{ secrets.ADMIN_EMAIL }}
+          ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+          PLUGGY_CLIENT_ID: ${{ secrets.PLUGGY_CLIENT_ID }}
+          PLUGGY_CLIENT_SECRET: ${{ secrets.PLUGGY_CLIENT_SECRET }}
+          PLUGGY_WEBHOOK_SECRET: ${{ secrets.PLUGGY_WEBHOOK_SECRET }}
+          PLUGGY_ITEM_IDS: ${{ secrets.PLUGGY_ITEM_IDS }}
+        run: |
+          if ! command -v esbuild >/dev/null 2>&1; then
+            npm install -g esbuild
+          fi
+
+          STACK_NAME="finiza-pluggy-sync-${TARGET_ENV}"
+          sam build --template-file functions/template.yaml
+
+          PARAMS=(
+            "BackendUrl=${BACKEND_URL}"
+            "PublishableKey=${PUBLISHABLE_KEY}"
+            "BranchArn=${BRANCH_ARN}"
+            "AppOrigin=${APP_ORIGIN}"
+            "AdminEmail=${ADMIN_EMAIL}"
+            "AdminPassword=${ADMIN_PASSWORD}"
+            "PluggyClientId=${PLUGGY_CLIENT_ID}"
+            "PluggyClientSecret=${PLUGGY_CLIENT_SECRET}"
+          )
+          if [ -n "$PLUGGY_WEBHOOK_SECRET" ]; then
+            PARAMS+=("PluggyWebhookSecret=${PLUGGY_WEBHOOK_SECRET}")
+          fi
+          if [ -n "$PLUGGY_ITEM_IDS" ]; then
+            PARAMS+=("PluggyItemIds=${PLUGGY_ITEM_IDS}")
+          fi
+
+          sam deploy \
+            --stack-name "$STACK_NAME" \
+            --resolve-s3 \
+            --capabilities CAPABILITY_IAM \
+            --no-confirm-changeset \
+            --no-fail-on-empty-changeset \
+            --parameter-overrides "${PARAMS[@]}"
+
+          SYNC_URL=$(aws cloudformation describe-stacks \
+            --stack-name "$STACK_NAME" \
+            --query "Stacks[0].Outputs[?OutputKey=='FunctionUrl'].OutputValue" \
+            --output text)
+          WEBHOOK_URL=$(aws cloudformation describe-stacks \
+            --stack-name "$STACK_NAME" \
+            --query "Stacks[0].Outputs[?OutputKey=='WebhookUrl'].OutputValue" \
+            --output text)
+
+          echo "sync_url=$SYNC_URL" >> "$GITHUB_OUTPUT"
+          echo "webhook_url=$WEBHOOK_URL" >> "$GITHUB_OUTPUT"
+
+      - name: Conectar URL da Lambda ao Frontend e finalizar Deploy
+        env:
+          SYNC_URL: ${{ steps.sam_deploy.outputs.sync_url }}
+        run: |
+          aws amplifygen3 var set AMPLIFY_PLUGGY_SYNC_URL "$SYNC_URL" --env "$TARGET_ENV"
+          aws amplifygen3 deploy --env "$TARGET_ENV"
+
+      - name: Resumo do Deploy
+        run: |
+          {
+            echo "## Finiza publicado com sucesso no AWS Amplify Gen 3"
+            echo ""
+            echo "- **Ambiente:** \`${TARGET_ENV}\`"
+            echo "- **Região AWS:** \`${AWS_REGION_RESOLVED}\`"
+            echo "- **URL do aplicativo:** ${{ steps.amplify_deploy.outputs.app_url }}"
+            echo "- **URL opcional de Webhook Pluggy:** \`${{ steps.sam_deploy.outputs.webhook_url }}\`"
+            echo "- **Conta Admin:** provisionada a partir dos secrets \`ADMIN_EMAIL\` e \`ADMIN_PASSWORD\` (cadastro público desativado)"
+            echo ""
+            echo "### Próximo passo"
+            echo "1. Abra a URL do aplicativo acima e faça login com seu \`ADMIN_EMAIL\` e \`ADMIN_PASSWORD\`."
+            echo "2. Acesse a aba **Open Finance** → **Conectar conta** e cole os \`itemId\`s das suas contas do Pluggy Passport (até 5 contas gratuitas)."
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -54,7 +54,32 @@ Construído pela **Inovacode** com **TypeScript**, **Node.js**, **React (Vite)**
 
 ---
 
-### Passo 3 — Deploy do Frontend + Banco PostgreSQL + Auth no AWS Amplify Gen 3
+### Passo 3 — Deploy Automático com 1 Clique via GitHub Actions *(funciona até pelo celular!)*
+
+O repositório já inclui o workflow [`.github/workflows/deploy.yml`](./.github/workflows/deploy.yml), que faz **tudo sozinho** (cria o app no Amplify Gen 3, aplica as migrations PostgreSQL, sincroniza seus secrets, cria sua conta admin e publica a Lambda agendada do Pluggy).
+
+1. No seu repositório (ou fork) no GitHub, vá em **Settings → Secrets and variables → Actions → New repository secret** e cadastre:
+
+| Secret no GitHub | Obrigatório? | Onde conseguir / o que colocar |
+| --- | --- | --- |
+| `AWS_ACCESS_KEY_ID` | Sim *(ou use `AWS_ROLE_ARN` via OIDC)* | Console AWS → **IAM → Users → Create user** (ex.: `finiza-deploy`) → anexe permissões de deploy → aba **Security credentials → Create access key → Third-party service** |
+| `AWS_SECRET_ACCESS_KEY` | Sim *(se usar Access Key)* | Gerado junto com o `AWS_ACCESS_KEY_ID` (copie na hora — aparece uma única vez) |
+| `AWS_REGION` | Opcional *(padrão: `us-east-1`)* | Região da AWS onde deseja hospedar (ex.: `us-east-1` ou `sa-east-1`) |
+| `ADMIN_EMAIL` | Sim | Seu e-mail pessoal para login único no Finiza |
+| `ADMIN_PASSWORD` | Sim | Sua senha forte e única de administrador (mín. 8 caracteres) |
+| `PLUGGY_CLIENT_ID` | Sim | **[passport.pluggy.ai](https://passport.pluggy.ai/)** → **Acesso via API → Criar acesso** |
+| `PLUGGY_CLIENT_SECRET` | Sim | Gerado junto com o `PLUGGY_CLIENT_ID` no Pluggy Passport (aparece uma única vez) |
+| `PLUGGY_WEBHOOK_SECRET` | Opcional | Qualquer frase/token aleatório criado por você para autenticar webhooks do Pluggy |
+| `PLUGGY_ITEM_IDS` | Opcional | IDs iniciais das contas separados por vírgula (também podem ser adicionados pela tela **Open Finance** do app) |
+
+2. Abra a aba **Actions** no GitHub (no navegador ou app do celular) → selecione **Deploy Finiza (AWS Amplify Gen 3)** → clique em **Run workflow** → escolha `production` → confirme **Run workflow**.
+3. Ao finalizar (cerca de 3–5 min), clique na execução concluída: o resumo (**Summary**) exibirá o **link direto do seu Finiza** pronto para login!
+
+---
+
+### Passo 3 (Alternativo via Terminal / CLI) — Deploy Manual no AWS Amplify Gen 3
+
+Caso prefira rodar diretamente pelo terminal da sua máquina (ou pelo AWS CloudShell):
 
 1. Autentique na sua conta AWS:
    ```bash
@@ -68,7 +93,7 @@ Construído pela **Inovacode** com **TypeScript**, **Node.js**, **React (Vite)**
    # Quando validar, publique em production:
    aws amplifygen3 deploy -e production
    ```
-   > **Console Web:** Você também pode acompanhar ou conectar seu fork GitHub diretamente no **[AWS Amplify Console](https://console.aws.amazon.com/amplifygen3/home)** (lembre-se de desativar deploys de PR de forks caso habilite CI por Git: `aws amplifygen3 env edit --env preview --deploy-on-fork-pull-request disable`).
+   > **Console Web:** Você também pode acompanhar seu app no **[AWS Amplify Console](https://console.aws.amazon.com/amplifygen3/home)** (lembre-se de desativar deploys de PR de forks caso habilite CI nativo por Git: `aws amplifygen3 env edit --env preview --deploy-on-fork-pull-request disable`).
 
 ---
 

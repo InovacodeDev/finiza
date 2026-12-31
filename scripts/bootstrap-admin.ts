@@ -58,9 +58,12 @@ async function main() {
     process.exit(1);
   }
 
+  const region = (process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION || '').trim() || undefined;
+
   const adminAuth = createServerAdmin({
     baseUrl: `${backendUrl}/auth`,
     awsCredentialsProvider: fromNodeProviderChain(),
+    ...(region ? { region } : {}),
   });
 
   const serviceDb = createClient(backendUrl, {
